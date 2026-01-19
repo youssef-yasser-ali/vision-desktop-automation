@@ -4,7 +4,7 @@ from typing import Optional, Tuple, List
 from PIL import Image, ImageDraw, ImageFont
 import numpy as np
 
-from .config import VISION_MODEL_NAME, VISION_TRUST_REMOTE_CODE, VISION_ATTN_IMPLEMENTATION
+from .config import VISION_MODEL_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -18,32 +18,18 @@ class VisionGrounder:
         logger.info("Initializing Vision Grounding System...")
         
         try:
-            import torch
-            from transformers import AutoProcessor, AutoModelForCausalLM
-            
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
-            logger.info(f"Using device: {self.device}")
+            from ultralytics import YOLO
             
             logger.info(f"Loading model: {model_name}")
             logger.info("⏳ This may take a few minutes on first run...")
             
-            self.model = AutoModelForCausalLM.from_pretrained(
-                model_name,
-                trust_remote_code=VISION_TRUST_REMOTE_CODE,
-                attn_implementation=VISION_ATTN_IMPLEMENTATION
-            ).to(self.device)
-            
-            self.processor = AutoProcessor.from_pretrained(
-                model_name,
-                trust_remote_code=VISION_TRUST_REMOTE_CODE
-            )
+            self.model = YOLO(model_name)
             
             logger.info("✓ Vision model loaded successfully!")
             
         except Exception as e:
             logger.error(f"Failed to load vision model: {e}")
             self.model = None
-            self.processor = None
     
     def ground_icon(
         self,
@@ -162,13 +148,6 @@ class VisionGrounder:
         """
         Run detection on an image region.
         """
-        # Resize for model input
-        model_size = (1024, 1024)  # Florence-2 prefers square input
-        scale_x = image.width / model_size[0]
-        scale_y = image.height / model_size[1]
-        
-        resized = image.resize(model_size, Image.Resampling.LANCZOS)
-        
         # Try different prompt strategies
         prompts = [
             f"{target}",  # Simple
@@ -180,7 +159,7 @@ class VisionGrounder:
         for prompt in prompts:
             logger.debug(f"  Trying prompt: '{prompt}'")
             
-            coords = self._run_detection(resized, prompt, scale_x, scale_y, offset)
+            coords = self._run_detection(image, prompt, offset, original_size)
             
             if coords:
                 return coords
@@ -191,60 +170,80 @@ class VisionGrounder:
         self,
         image: Image.Image,
         prompt: str,
-        scale_x: float,
-        scale_y: float,
-        offset: Tuple[int, int]
+        offset: Tuple[int, int],
+        original_size: Tuple[int, int]
     ) -> Optional[Tuple[int, int]]:
         """
-        Run model inference and parse results.
+        Run model inference and parse results using YOLOE-26.
+        YOLOE-26 supports open-vocabulary detection via text prompts.
         """
         try:
-            # Use phrase grounding task
-            task = "<CAPTION_TO_PHRASE_GROUNDING>"
-            full_prompt = f"{task}{prompt}"
+            # YOLOE-26 open-vocabulary detection using text prompts
+            # Try to set text prompts for open-vocabulary detection
+            try:
+                # Check if model supports text prompts
+                if hasattr(self.model, 'set_classes') and hasattr(self.model, 'get_text_pe'):
+                    logger.debug(f"    Setting text prompt: '{prompt}'")
+                    # Get text prompt embeddings
+                    text_pe = self.model.get_text_pe([prompt])
+                    if text_pe is not None:
+                        # Set classes with text prompt embeddings
+                        self.model.set_classes([prompt], text_pe)
+                        logger.debug(f"    Text prompt set successfully")
+            except Exception as e:
+                logger.debug(f"    Could not set text prompt (may use prompt-free mode): {e}")
             
-            # Process
-            inputs = self.processor(
-                text=full_prompt,
-                images=image,
-                return_tensors="pt"
-            ).to(self.device)
-            
-            # Generate
-            generated_ids = self.model.generate(
-                input_ids=inputs["input_ids"],
-                pixel_values=inputs["pixel_values"],
-                max_new_tokens=1024,
-                num_beams=3,
-                early_stopping=False,
-                do_sample=False,
-                use_cache=False
+            # Run inference with lower confidence for icon detection
+            # YOLOE-26 supports open-vocabulary, so it should detect objects based on text prompts
+            results = self.model.predict(
+                source=image,
+                conf=0.1,  # Lower confidence threshold for icons (they can be small)
+                verbose=False,
+                imgsz=1280  # Use larger image size for better detection of small icons
             )
             
-            # Decode
-            generated_text = self.processor.batch_decode(
-                generated_ids,
-                skip_special_tokens=False
-            )[0]
-            
-            # Parse
-            parsed = self.processor.post_process_generation(
-                generated_text,
-                task=task,
-                image_size=(image.width, image.height)
-            )
-            
-            # Extract bboxes
-            if task not in parsed or 'bboxes' not in parsed[task]:
+            if not results or len(results) == 0:
+                logger.debug(f"    No results returned from model")
                 return None
             
-            bboxes = parsed[task]['bboxes']
+            result = results[0]
+            
+            # Extract boxes from results
+            boxes = result.boxes
+            
+            if boxes is None or len(boxes) == 0:
+                logger.debug(f"    No boxes detected in image")
+                return None
+            
+            logger.debug(f"    Found {len(boxes)} total detections")
+            
+            # Get all bounding boxes with their confidence scores
+            bboxes = []
+            for i, box in enumerate(boxes):
+                # Get box coordinates (xyxy format)
+                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                # Get confidence score
+                conf = float(box.conf[0].cpu().numpy()) if hasattr(box, 'conf') and box.conf is not None else 0.0
+                
+                logger.debug(f"    Detection {i}: bbox=({int(x1)},{int(y1)},{int(x2)},{int(y2)}), conf={conf:.3f}")
+                
+                bboxes.append([int(x1), int(y1), int(x2), int(y2), conf])
             
             if not bboxes:
+                logger.debug(f"    No bounding boxes extracted")
                 return None
             
-            # Filter valid detections
-            valid = self._filter_bboxes(bboxes, image.size)
+            # Filter valid detections (icons should be small and roughly square)
+            valid = self._filter_bboxes([b[:4] for b in bboxes], image.size)
+            
+            if not valid:
+                logger.debug(f"    No valid icon detections after filtering")
+                # If no valid icons, try using all detections sorted by confidence
+                logger.debug(f"    Trying all detections sorted by confidence...")
+                bboxes_sorted = sorted(bboxes, key=lambda b: b[4], reverse=True)
+                if bboxes_sorted:
+                    valid = [bboxes_sorted[0][:4]]
+                    logger.debug(f"    Using highest confidence detection: {bboxes_sorted[0][4]:.3f}")
             
             if not valid:
                 logger.debug(f"    No valid detections for '{prompt}'")
@@ -258,16 +257,18 @@ class VisionGrounder:
             center_x = (x1 + x2) / 2
             center_y = (y1 + y2) / 2
             
-            # Scale back to original
-            final_x = int(center_x * scale_x + offset[0])
-            final_y = int(center_y * scale_y + offset[1])
+            # Apply offset to get coordinates in original image space
+            final_x = int(center_x + offset[0])
+            final_y = int(center_y + offset[1])
             
             logger.info(f"  ✓ Found with prompt '{prompt}' at ({final_x}, {final_y})")
             
             return (final_x, final_y)
             
         except Exception as e:
-            logger.debug(f"    Detection error: {e}")
+            logger.error(f"    Detection error: {e}")
+            import traceback
+            logger.debug(traceback.format_exc())
             return None
     
     def _filter_bboxes(
@@ -285,19 +286,22 @@ class VisionGrounder:
         valid = []
         
         for bbox in bboxes:
+            if len(bbox) < 4:
+                continue
+                
             x1, y1, x2, y2 = bbox
             
             w = x2 - x1
             h = y2 - y1
             area = w * h
             
-            # Icon constraints
-            min_area = 400  # At least 20x20 pixels
-            max_area = total_area * 0.02  # Max 2% of screen
+            # Icon constraints - more lenient for desktop icons
+            min_area = 100  # At least 10x10 pixels (smaller icons)
+            max_area = total_area * 0.1  # Max 10% of screen (more lenient)
             
-            # Aspect ratio (roughly square)
+            # Aspect ratio (roughly square, but very lenient)
             aspect = w / h if h > 0 else 0
-            is_square = 0.3 < aspect < 3.0  # Very lenient
+            is_square = 0.2 < aspect < 5.0  # Very lenient for different icon shapes
             
             # Not fullscreen
             is_fullscreen = (
@@ -305,10 +309,14 @@ class VisionGrounder:
                 abs(x2 - width) < 10 and abs(y2 - height) < 10
             )
             
+            # Allow if it's a reasonable size and not fullscreen
             if (min_area < area < max_area and 
                 is_square and 
                 not is_fullscreen):
                 valid.append(bbox)
+                logger.debug(f"      Valid icon: area={area}, aspect={aspect:.2f}, bbox=({x1},{y1},{x2},{y2})")
+            else:
+                logger.debug(f"      Filtered out: area={area}, aspect={aspect:.2f}, fullscreen={is_fullscreen}")
         
         # Sort by size (smaller = more likely icon)
         valid.sort(key=lambda b: (b[2]-b[0]) * (b[3]-b[1]))

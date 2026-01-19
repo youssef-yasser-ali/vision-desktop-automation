@@ -6,8 +6,11 @@ numpy>=1.24.0
 opencv-python>=4.8.0
 python-dotenv>=1.2.1
 
-# Vision model (PyTorch + Transformetorch>=2.0.0
-transformers>=4.35.0
+# Vision model (PyTorch + Ultralytics YOLO)
+torch>=2.0.0
+ultralytics>=8.0.0
+# CLIP for YOLOE-26 open-vocabulary detection
+git+https://github.com/ultralytics/CLIP.git
 
 # Windows-specific (install on Windows only)
 # pywin32>=306

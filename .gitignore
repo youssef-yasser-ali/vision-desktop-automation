@@ -57,3 +57,7 @@ Thumbs.db
 DISCUSSION_TOPICS.md
 
 .env
+
+yoloe-26l-seg/
+yoloe-26l-seg.pt
+mobileclip2_b.ts 
